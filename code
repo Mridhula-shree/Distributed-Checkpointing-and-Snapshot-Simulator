@@ -1,0 +1,242 @@
+# ============================================================
+# Global Snapshot and Consistent Checkpointing Simulation
+# ============================================================
+# Demonstrates:
+# 1. Chandy-Lamport Global Snapshot Algorithm
+# 2. Coordinated Checkpointing
+# ------------------------------------------------------------
+# Works as a conceptual model for distributed systems.
+# ============================================================
+
+import random, time, threading, queue, pprint
+
+random.seed(1)
+
+# ------------------------------------------------------------
+# Message and Channel definitions
+# ------------------------------------------------------------
+class Message:
+    def __init__(self, src, dst, payload, kind='app'):
+        self.src = src
+        self.dst = dst
+        self.payload = payload
+        self.kind = kind  # 'app' or 'marker'
+    def __repr__(self):
+        return f"Message({self.src}->{self.dst}, {self.payload}, {self.kind})"
+
+
+class Channel:
+    def __init__(self, src, dst):
+        self.src = src
+        self.dst = dst
+        self.queue = queue.Queue()
+    def send(self, msg):
+        self.queue.put(msg)
+    def recv_all_now(self):
+        items = []
+        while not self.queue.empty():
+            items.append(self.queue.get_nowait())
+        return items
+    def __repr__(self):
+        return f"Channel({self.src}->{self.dst}, qsize={self.queue.qsize()})"
+
+
+# ------------------------------------------------------------
+# Process definition
+# ------------------------------------------------------------
+class Process(threading.Thread):
+    def __init__(self, pid, channels_out, channels_in):
+        super().__init__()
+        self.pid = pid
+        self.channels_out = channels_out  # dict pid->Channel for outgoing
+        self.channels_in = channels_in    # dict pid->Channel for incoming
+        self.local_state = {"counter": 0}
+        self.running = True
+        self.lock = threading.Lock()
+
+        # For Chandy-Lamport snapshot
+        self.recording = {}
+        self.local_snapshot = None
+        self.channel_snapshots = {}
+        self.received_marker = set()
+
+        # For coordinated checkpointing
+        self.checkpoint_counter = 0
+        self.checkpoints = []
+        self.trace = []
+
+    # ----------------------------------------
+    # Application logic (sending/receiving)
+    # ----------------------------------------
+    def send_app_message(self, dst, payload=None):
+        if payload is None:
+            payload = {"value": f"m{self.local_state['counter']} from {self.pid}"}
+        msg = Message(self.pid, dst, payload, kind='app')
+        self.channels_out[dst].send(msg)
+        self.trace.append(f"{self.pid} sent APP -> {dst}: {payload}")
+        with self.lock:
+            self.local_state['counter'] += 1
+
+    def send_marker(self):
+        for dst, ch in self.channels_out.items():
+            marker = Message(self.pid, dst, None, kind='marker')
+            ch.send(marker)
+        self.trace.append(f"{self.pid} sent MARKER to all")
+
+    # ----------------------------------------
+    # Chandy-Lamport snapshot handling
+    # ----------------------------------------
+    def start_snapshot(self):
+        # Initiator records local state and sends markers
+        with self.lock:
+            self.local_snapshot = dict(self.local_state)
+        for src in self.channels_in:
+            self.recording[src] = True
+            self.channel_snapshots[src] = []
+        self.received_marker.add(self.pid)
+        self.trace.append(f"{self.pid} initiated SNAPSHOT, local_state={self.local_snapshot}")
+        self.send_marker()
+
+    def handle_marker(self, src):
+        if src not in self.received_marker:
+            with self.lock:
+                self.local_snapshot = dict(self.local_state)
+            for s in self.channels_in:
+                if s not in self.channel_snapshots:
+                    self.recording[s] = True
+                    self.channel_snapshots[s] = []
+            self.received_marker.add(self.pid)
+            self.trace.append(f"{self.pid} received FIRST MARKER from {src}, recorded local_state={self.local_snapshot}")
+            self.send_marker()
+        if src in self.recording and self.recording[src]:
+            self.recording[src] = False
+            self.trace.append(f"{self.pid} stops recording channel {src}->{self.pid}")
+
+    def process_incoming(self):
+        for src, ch in self.channels_in.items():
+            while not ch.queue.empty():
+                msg = ch.queue.get_nowait()
+                if msg.kind == 'marker':
+                    self.handle_marker(msg.src)
+                else:
+                    if self.recording.get(src, False):
+                        self.channel_snapshots.setdefault(src, []).append(msg)
+                        self.trace.append(f"{self.pid} recorded in-transit from {src}: {msg.payload}")
+                    self.apply_message(msg)
+        time.sleep(0.01)
+
+    def apply_message(self, msg):
+        with self.lock:
+            self.local_state['counter'] += 1
+        self.trace.append(f"{self.pid} delivered APP from {msg.src}: {msg.payload}")
+
+    def run(self):
+        while self.running:
+            self.process_incoming()
+            if random.random() < 0.05:
+                if self.channels_out:
+                    dst = random.choice(list(self.channels_out.keys()))
+                    self.send_app_message(dst)
+            time.sleep(0.02)
+
+    def stop(self):
+        self.running = False
+
+    # ----------------------------------------
+    # Coordinated Checkpointing
+    # ----------------------------------------
+    def coordinated_checkpoint(self):
+        with self.lock:
+            self.checkpoint_counter += 1
+            cp = dict(self.local_state)
+            self.checkpoints.append(cp)
+        self.trace.append(f"{self.pid} took COORDINATED checkpoint #{self.checkpoint_counter}: {cp}")
+
+
+# ------------------------------------------------------------
+# Helper functions to build and simulate
+# ------------------------------------------------------------
+def build_ring(n):
+    procs = {}
+    channels = {}
+    for i in range(n):
+        channels[(i, (i+1) % n)] = Channel(i, (i+1) % n)
+        channels[((i+1) % n, i)] = Channel((i+1) % n, i)
+    for i in range(n):
+        out = {}
+        inp = {}
+        for j in range(n):
+            if (i, j) in channels:
+                out[j] = channels[(i, j)]
+            if (j, i) in channels:
+                inp[j] = channels[(j, i)]
+        procs[i] = Process(i, out, inp)
+    return procs, channels
+
+
+# ------------------------------------------------------------
+# 1. Run Chandy-Lamport Global Snapshot Example
+# ------------------------------------------------------------
+def run_chandy_lamport_example():
+    procs, channels = build_ring(4)
+    for p in procs.values():
+        p.start()
+
+    time.sleep(0.5)
+    initiator = procs[0]
+    initiator.start_snapshot()
+    time.sleep(1.0)
+
+    for p in procs.values():
+        p.stop()
+    for p in procs.values():
+        p.join()
+
+    snapshot = {}
+    for pid, p in procs.items():
+        snapshot[pid] = {
+            "local_snapshot": p.local_snapshot,
+            "channel_snapshots": p.channel_snapshots,
+            "trace_tail": p.trace[-10:],
+        }
+    print("\n=== Chandy-Lamport Global Snapshot Result ===")
+    pprint.pprint(snapshot, width=140)
+    return procs, channels, snapshot
+
+
+# ------------------------------------------------------------
+# 2. Run Coordinated Checkpointing Example
+# ------------------------------------------------------------
+def run_coordinated_checkpoint_example():
+    procs, channels = build_ring(3)
+    for p in procs.values():
+        p.start()
+
+    time.sleep(0.5)
+    for p in procs.values():
+        p.coordinated_checkpoint()
+    time.sleep(0.5)
+    for p in procs.values():
+        p.coordinated_checkpoint()
+    time.sleep(0.2)
+
+    for p in procs.values():
+        p.stop()
+    for p in procs.values():
+        p.join()
+
+    print("\n=== Coordinated Checkpointing Result ===")
+    for pid, p in procs.items():
+        print(f"Process {pid} checkpoints: {p.checkpoints}")
+    return procs, channels
+
+
+# ------------------------------------------------------------
+# Main Driver
+# ------------------------------------------------------------
+if __name__ == '__main__':
+    print("Running Chandy-Lamport example...")
+    run_chandy_lamport_example()
+
+    print("\nRunning Coordinated Checkpoint example...")
+    run_coordinated_checkpoint_example()
